@@ -1,23 +1,49 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="1.0.0"
-RES="1920x1080"
+VERSION="2.0.0-dev"
+
+# Default settings
 SERIAL=""
+APP=""
 QUERY=""
+RES="1920x1080"
+DPI=""                 # empty = default device DPI
+CODEC="h264"           # h264 | h265 | av1
+BITRATE="8M"           # e.g. 4M, 8M, 16M
+MAX_FPS="0"            # 0 = unlimited
+AUDIO="on"             # on | off
+KEYBOARD="sdk"         # sdk | uhid
+SYS_DECOR="on"         # on | off (--no-vd-system-decorations)
+KEEP_CONTENT="off"     # on (--no-vd-destroy-content) | off
+STAY_AWAKE="off"       # on (--stay-awake) | off
+
+# Colors (disabled if not a terminal)
+if [[ -t 1 ]]; then
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    CYAN=$'\033[36m'
+    GREEN=$'\033[32m'
+    YELLOW=$'\033[33m'
+    RED=$'\033[31m'
+    RESET=$'\033[0m'
+else
+    BOLD="" DIM="" CYAN="" GREEN="" YELLOW="" RED="" RESET=""
+fi
 
 show_help() {
-    cat <<EOF
+    cat <<HELP
 Usage: scrun [OPTIONS] [APP_QUERY]
 
 Run an Android app on a scrcpy virtual display.
+Run with no APP_QUERY to open the interactive dashboard.
 
 Options:
   -s, --serial <SERIAL>   Target a specific ADB device
   -r, --res <WxH>         Virtual display resolution (default: 1920x1080)
   -h, --help              Show this help and exit
   -v, --version           Show version and exit
-EOF
+HELP
 }
 
 while [[ $# -gt 0 ]]; do
@@ -39,12 +65,15 @@ for cmd in adb scrcpy; do
     command -v "$cmd" >/dev/null 2>&1 || { echo "Error: '$cmd' not found." >&2; exit 1; }
 done
 
-# 1. Device selection
-if [[ -z "$SERIAL" ]]; then
+pick_device() {
+    local devices count selected dev
     devices=$(adb devices -l | awk '$2=="device"')
-    [[ -n "$devices" ]] || { echo "Error: No ADB device connected." >&2; exit 1; }
+    if [[ -z "$devices" ]]; then
+        echo "${RED}Error: No ADB device connected.${RESET}" >&2
+        return 1
+    fi
     count=$(wc -l <<< "$devices" | tr -d ' ')
-    if [[ "$count" -eq 1 ]]; then
+    if [[ "$count" -eq 1 && "${1:-}" != "force" ]]; then
         selected="$devices"
     elif command -v fzf >/dev/null 2>&1; then
         selected=$(fzf --height=10 --prompt="Select Device > " <<< "$devices" || true)
@@ -56,34 +85,178 @@ if [[ -z "$SERIAL" ]]; then
         done
         selected=$(sed -n "${dev}p" <<< "$devices")
     fi
-    [[ -n "${selected:-}" ]] || exit 0
+    [[ -n "${selected:-}" ]] || return 1
     SERIAL="${selected%%[[:space:]]*}"
-fi
+}
 
-# 2. App selection
-packages=$(adb -s "$SERIAL" shell pm list packages | sed 's/^package://' | tr -d '\r' | sort)
-[[ -n "$packages" ]] || { echo "Error: no packages from $SERIAL." >&2; exit 1; }
-
-if command -v fzf >/dev/null 2>&1; then
-    final=$(fzf --height=15 --query="$QUERY" --select-1 --prompt="Launch App > " <<< "$packages" || true)
-else
-    [[ -n "$QUERY" ]] || read -rp "App name to search: " QUERY
-    matches=$(grep -iF -- "$QUERY" <<< "$packages" || true)
-    [[ -n "$matches" ]] || { echo "No match for '$QUERY'." >&2; exit 1; }
-    n_matches=$(wc -l <<< "$matches" | tr -d ' ')
-    if [[ "$n_matches" -gt 1 ]]; then
-        nl -w2 -s'. ' <<< "$matches"
-        read -rp "Select app (1-$n_matches): " n
-        until [[ "$n" =~ ^[0-9]+$ ]] && [[ "$n" -ge 1 ]] && [[ "$n" -le "$n_matches" ]]; do
-            read -rp "Enter a number between 1 and $n_matches: " n
-        done
-        final=$(sed -n "${n}p" <<< "$matches")
-    else
-        final="$matches"
+pick_app() {
+    local q="${1:-}" packages matches n_matches n chosen
+    if [[ -z "$SERIAL" ]]; then
+        pick_device || return 1
     fi
-fi
-[[ -n "${final:-}" ]] || exit 0
+    packages=$(adb -s "$SERIAL" shell pm list packages | sed 's/^package://' | tr -d '\r' | sort)
+    if [[ -z "$packages" ]]; then
+        echo "${RED}Error: No packages returned from $SERIAL.${RESET}" >&2
+        return 1
+    fi
 
-# 3. Launch
-echo "Launching '$final' on '$SERIAL' ($RES)..."
-exec scrcpy -s "$SERIAL" --new-display="$RES" --start-app="$final"
+    if command -v fzf >/dev/null 2>&1; then
+        chosen=$(fzf --height=18 --query="$q" --select-1 --prompt="Select App > " <<< "$packages" || true)
+    else
+        [[ -n "$q" ]] || read -rp "App name to search: " q
+        matches=$(grep -iF -- "$q" <<< "$packages" || true)
+        if [[ -z "$matches" ]]; then
+            echo "${RED}No match for '$q'.${RESET}" >&2
+            return 1
+        fi
+        n_matches=$(wc -l <<< "$matches" | tr -d ' ')
+        if [[ "$n_matches" -gt 1 ]]; then
+            nl -w2 -s'. ' <<< "$matches"
+            read -rp "Select app (1-$n_matches): " n
+            until [[ "$n" =~ ^[0-9]+$ ]] && [[ "$n" -ge 1 ]] && [[ "$n" -le "$n_matches" ]]; do
+                read -rp "Enter a number between 1 and $n_matches: " n
+            done
+            chosen=$(sed -n "${n}p" <<< "$matches")
+        else
+            chosen="$matches"
+        fi
+    fi
+    [[ -n "${chosen:-}" ]] || return 1
+    APP="$chosen"
+}
+
+build_scrcpy_cmd() {
+    local display_arg="$RES"
+    [[ -n "$DPI" ]] && display_arg="${RES}/${DPI}"
+
+    CMD=(scrcpy -s "$SERIAL" "--new-display=$display_arg")
+    [[ -n "$APP" ]] && CMD+=("--start-app=$APP")
+    CMD+=("--video-codec=$CODEC" "--video-bit-rate=$BITRATE")
+    [[ "$MAX_FPS" != "0" ]] && CMD+=("--max-fps=$MAX_FPS")
+    [[ "$AUDIO" == "off" ]] && CMD+=("--no-audio")
+    [[ "$KEYBOARD" == "uhid" ]] && CMD+=("--keyboard=uhid")
+    [[ "$SYS_DECOR" == "off" ]] && CMD+=("--no-vd-system-decorations")
+    [[ "$KEEP_CONTENT" == "on" ]] && CMD+=("--no-vd-destroy-content")
+    [[ "$STAY_AWAKE" == "on" ]] && CMD+=("--stay-awake")
+}
+
+badge() {
+    if [[ "$1" == "on" ]]; then
+        printf "%sON%s" "$GREEN" "$RESET"
+    else
+        printf "%sOFF%s" "$DIM" "$RESET"
+    fi
+}
+
+draw_dashboard() {
+    clear
+    build_scrcpy_cmd
+    printf "%s=== scrun v%s — Virtual Display Control ===%s\n\n" "$BOLD$CYAN" "$VERSION" "$RESET"
+
+    printf "  %s[d]%s Device      : %s\n" "$BOLD" "$RESET" "${SERIAL:-${YELLOW}(none)${RESET}}"
+    printf "  %s[a]%s App         : %s\n" "$BOLD" "$RESET" "${APP:-${YELLOW}(launcher / none)${RESET}}"
+    printf "\n"
+    printf "  %s[1]%s Resolution  : %s\n" "$BOLD" "$RESET" "$RES"
+    printf "  %s[2]%s DPI         : %s\n" "$BOLD" "$RESET" "${DPI:-default}"
+    printf "  %s[3]%s Codec       : %s\n" "$BOLD" "$RESET" "$CODEC"
+    printf "  %s[4]%s Bitrate     : %s\n" "$BOLD" "$RESET" "$BITRATE"
+    printf "  %s[5]%s Max FPS     : %s\n" "$BOLD" "$RESET" "$([[ "$MAX_FPS" == "0" ]] && echo "unlimited" || echo "$MAX_FPS")"
+    printf "  %s[6]%s Audio       : %s\n" "$BOLD" "$RESET" "$(badge "$AUDIO")"
+    printf "  %s[7]%s Keyboard    : %s\n" "$BOLD" "$RESET" "$KEYBOARD"
+    printf "  %s[8]%s Sys Decor   : %s\n" "$BOLD" "$RESET" "$(badge "$SYS_DECOR")"
+    printf "  %s[9]%s Keep Content: %s\n" "$BOLD" "$RESET" "$(badge "$KEEP_CONTENT")"
+    printf "  %s[0]%s Stay Awake  : %s\n" "$BOLD" "$RESET" "$(badge "$STAY_AWAKE")"
+    printf "\n%sCommand preview:%s\n  %s%s%s\n\n" "$DIM" "$RESET" "$CYAN" "${CMD[*]}" "$RESET"
+    printf "  %s[Enter]%s Launch   %s[q]%s Quit\n" "$GREEN$BOLD" "$RESET" "$RED$BOLD" "$RESET"
+}
+
+run_dashboard() {
+    # Auto-detect single device on startup (don't exit if none connected yet)
+    if [[ -z "$SERIAL" ]]; then
+        pick_device 2>/dev/null || true
+    fi
+
+    local key input
+    while true; do
+        draw_dashboard
+        read -rsn1 key
+        case "$key" in
+            "")
+                if [[ -z "$SERIAL" ]]; then
+                    echo -e "\n${RED}No device selected. Press [d] to select a device.${RESET}"
+                    sleep 1.2
+                    continue
+                fi
+                build_scrcpy_cmd
+                echo -e "\nLaunching..."
+                exec "${CMD[@]}"
+                ;;
+            q|Q)
+                echo ""
+                exit 0
+                ;;
+            d|D)
+                echo ""
+                pick_device force || { sleep 1; }
+                ;;
+            a|A)
+                echo ""
+                pick_app "" || { sleep 1; }
+                ;;
+            1)
+                echo ""
+                read -rp "Resolution (e.g. 1920x1080, 1280x720) [$RES]: " input
+                [[ -n "$input" ]] && RES="$input"
+                ;;
+            2)
+                echo ""
+                read -rp "DPI (number, or 'default' to clear) [${DPI:-default}]: " input
+                if [[ "$input" == "default" ]]; then
+                    DPI=""
+                elif [[ "$input" =~ ^[0-9]+$ ]]; then
+                    DPI="$input"
+                fi
+                ;;
+            3)
+                case "$CODEC" in
+                    h264) CODEC="h265" ;;
+                    h265) CODEC="av1" ;;
+                    *)    CODEC="h264" ;;
+                esac
+                ;;
+            4)
+                case "$BITRATE" in
+                    4M)  BITRATE="8M" ;;
+                    8M)  BITRATE="16M" ;;
+                    16M) BITRATE="24M" ;;
+                    *)   BITRATE="4M" ;;
+                esac
+                ;;
+            5)
+                case "$MAX_FPS" in
+                    0)  MAX_FPS="30" ;;
+                    30) MAX_FPS="60" ;;
+                    60) MAX_FPS="90" ;;
+                    90) MAX_FPS="120" ;;
+                    *)  MAX_FPS="0" ;;
+                esac
+                ;;
+            6) [[ "$AUDIO" == "on" ]] && AUDIO="off" || AUDIO="on" ;;
+            7) [[ "$KEYBOARD" == "sdk" ]] && KEYBOARD="uhid" || KEYBOARD="sdk" ;;
+            8) [[ "$SYS_DECOR" == "on" ]] && SYS_DECOR="off" || SYS_DECOR="on" ;;
+            9) [[ "$KEEP_CONTENT" == "on" ]] && KEEP_CONTENT="off" || KEEP_CONTENT="on" ;;
+            0) [[ "$STAY_AWAKE" == "on" ]] && STAY_AWAKE="off" || STAY_AWAKE="on" ;;
+        esac
+    done
+}
+
+# Fast path if an app query was passed on the command line
+if [[ -n "$QUERY" ]]; then
+    pick_device || exit 1
+    pick_app "$QUERY" || exit 1
+    build_scrcpy_cmd
+    echo "Launching '$APP' on '$SERIAL' ($RES)..."
+    exec "${CMD[@]}"
+else
+    run_dashboard
+fi
